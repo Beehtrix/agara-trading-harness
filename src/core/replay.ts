@@ -7,7 +7,7 @@ import { closeSync, openSync, statSync, writeSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Action, Event, Machine } from './events.ts';
-import { listLogFiles, readEvents, type LogGaps } from './log.ts';
+import { readEvents, type LogGaps } from './log.ts';
 
 export type MachineFactory = (out: (line: string) => void) => Machine;
 
@@ -51,10 +51,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const r = replay(readEvents(path, { from: from ? Number(from) : undefined, to: to ? Number(to) : undefined, gaps }), machine);
   flush();
   if (outPath) closeSync(fd);
-  // A crash tail on the newest file is expected; a truncated closed file is a gap in the log.
+  // A crash tail is accepted when the next file starts with a boot (or it is the newest file);
+  // a truncated closed file or missing events is a real gap in the log.
   const isDir = statSync(path).isDirectory();
-  const newest = isDir ? listLogFiles(path).at(-1)?.path : path;
-  const closedTruncated = gaps.truncatedFiles.filter((f) => f !== newest);
+  const closedTruncated = gaps.closedTruncatedFiles ?? [];
+  const missing = Object.entries(gaps.missingEvents ?? {});
   const notes: string[] = [];
   if (gaps.truncatedFiles.length) {
     const names = gaps.truncatedFiles.map((f) => (isDir ? relative(path, f) : f));
@@ -64,5 +65,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const suffix = notes.length ? ` [${notes.join('; ')}]` : '';
   console.error(`replayed ${r.events} events, ${r.acts} logged actions, ${r.mismatches} mismatches${suffix}`);
   if (closedTruncated.length) console.error(`truncated closed log file: ${closedTruncated.map((f) => (isDir ? relative(path, f) : f)).join(', ')}`);
-  process.exitCode = r.mismatches || closedTruncated.length ? 1 : 0;
+  for (const [f, count] of missing) console.error(`missing ${count} ${count === 1 ? 'event' : 'events'} before ${isDir ? relative(path, f) : f}`);
+  process.exitCode = r.mismatches || closedTruncated.length || missing.length ? 1 : 0;
 }

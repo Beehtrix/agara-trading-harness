@@ -139,6 +139,22 @@ function inflater(): (chunk: Buffer, flush?: number) => Buffer {
 export interface LogGaps {
   truncatedFiles: string[];
   unparsableLines: number;
+  /** Truncated files followed by a file whose first event is not `boot` (a real gap). */
+  closedTruncatedFiles?: string[];
+  /** Missing events before a file that does not start with `boot`, keyed by that file. */
+  missingEvents?: Record<string, number>;
+}
+
+function recordMissing(gaps: LogGaps | undefined, file: string, count: number): void {
+  if (!gaps || count <= 0) return;
+  if (!gaps.missingEvents) gaps.missingEvents = {};
+  gaps.missingEvents[file] = (gaps.missingEvents[file] ?? 0) + count;
+}
+
+function recordClosedTruncated(gaps: LogGaps | undefined, file: string): void {
+  if (!gaps) return;
+  if (!gaps.closedTruncatedFiles) gaps.closedTruncatedFiles = [];
+  gaps.closedTruncatedFiles.push(file);
 }
 
 /** Complete lines of one gzip file; stops at a truncated or corrupt tail and calls `onTruncated` for it. */
@@ -171,19 +187,37 @@ export function* gzLines(path: string, onTruncated?: () => void): Generator<stri
 }
 
 /** Events of one file or a whole log directory in log order; `from` <= t < `to` when given.
- *  If `gaps` is given, truncated files and lines that are not JSON are recorded there. */
+ *  If `gaps` is given, truncated files, missing events and lines that are not JSON are
+ *  recorded there. A process restart starts the next file with a `boot` event; a truncated
+ *  file before a `boot` is only a crash tail, while a truncated file before another event
+ *  is a closed gap. Missing event numbers between adjacent files are gaps too. */
 export function* readEvents(path: string, opts: { from?: number; to?: number; gaps?: LogGaps } = {}): Generator<Event> {
   const from = opts.from ?? -Infinity, to = opts.to ?? Infinity;
   const gaps = opts.gaps;
-  const files = statSync(path).isDirectory()
+  const isDir = statSync(path).isDirectory();
+  const files = isDir
     ? listLogFiles(path).filter((f) => f.start + 3_600_000 > from && f.start < to).map((f) => f.path)
     : [path];
+  let prev: { path: string; lastN?: number; truncated: boolean } | null = null;
   for (const f of files) {
-    for (const line of gzLines(f, () => gaps?.truncatedFiles.push(f))) {
+    let truncated = false;
+    let first: Event | undefined;
+    let lastN: number | undefined;
+    for (const line of gzLines(f, () => { truncated = true; gaps?.truncatedFiles.push(f); })) {
       if (!line) continue;
       let e: Event;
       try { e = JSON.parse(line); } catch { if (gaps) gaps.unparsableLines++; continue; }
+      if (first === undefined) {
+        first = e;
+        if (prev) {
+          if (prev.truncated && e.k !== 'boot') recordClosedTruncated(gaps, prev.path);
+          if (e.k !== 'boot' && prev.lastN !== undefined) recordMissing(gaps, f, e.n - prev.lastN - 1);
+        }
+      }
       if (e.t >= from && e.t < to) yield e;
+      lastN = e.n;
     }
+    if (prev && prev.truncated && first === undefined) recordClosedTruncated(gaps, prev.path);
+    prev = { path: f, lastN, truncated };
   }
 }

@@ -119,6 +119,31 @@ test('replay CLI reports truncated files as gaps and exits 1 only for a closed f
   assert.match(closed.stderr, /truncated closed log file: .*07\.jsonl\.gz/);
 });
 
+test('replay CLI accepts a crash tail before a restarted boot and counts real gaps', () => {
+  const cli = fileURLToPath(new URL('../../src/core/replay.ts', import.meta.url));
+  const line = (n: number, t: number, k = 'timer') => JSON.stringify(k === 'boot' ? { n, t, k, v: 1, cfg: {} } : { n, t, k });
+  // A crash leaves a cut gzip file; the restarted process writes the next part with a boot first.
+  const crashDir = mkdtempSync(join(tmpdir(), 'replay-crash-'));
+  const crashDay = join(crashDir, '2026-11-14');
+  mkdirSync(crashDay, { recursive: true });
+  const cut = gzipSync([line(1, T0, 'boot'), line(2, T0 + 1), line(3, T0 + 2)].join('\n') + '\n');
+  writeFileSync(join(crashDay, '05.jsonl.gz'), cut.subarray(0, Math.floor(cut.length / 2)));
+  writeFileSync(join(crashDay, '05.1.jsonl.gz'), gzipSync([line(1, T0 + 4, 'boot'), line(2, T0 + 5)].join('\n') + '\n'));
+  const crash = spawnSync(process.execPath, [cli, crashDir], { encoding: 'utf8' });
+  assert.equal(crash.status, 0, crash.stderr);
+  assert.match(crash.stderr, /\[1 truncated file \([^)]*05\.jsonl\.gz\)\]/);
+  assert.doesNotMatch(crash.stderr, /truncated closed log file|missing \d+ events?/);
+  // A non-boot file after a cut file is a real gap: next.n - last.n - 1.
+  const gapDir = mkdtempSync(join(tmpdir(), 'replay-gap-count-'));
+  const gapDay = join(gapDir, '2026-11-14');
+  mkdirSync(gapDay, { recursive: true });
+  writeFileSync(join(gapDay, '05.jsonl.gz'), gzipSync([line(1, T0), line(2, T0 + 1), line(3, T0 + 2)].join('\n') + '\n'));
+  writeFileSync(join(gapDay, '06.jsonl.gz'), gzipSync([line(8, T0 + 3), line(9, T0 + 4)].join('\n') + '\n'));
+  const gap = spawnSync(process.execPath, [cli, gapDir], { encoding: 'utf8' });
+  assert.equal(gap.status, 1, gap.stderr);
+  assert.match(gap.stderr, /missing 4 events before .*06\.jsonl\.gz/);
+});
+
 test('replay CLI prints unparseable lines next to the mismatch count', () => {
   const dir = mkdtempSync(join(tmpdir(), 'replay-bad-'));
   mkdirSync(join(dir, '2026-11-14'), { recursive: true });
